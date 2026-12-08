@@ -1,0 +1,166 @@
+name: tci-ai-backend
+
+x-api-build: &api-build
+  image: tci-ai-api:dev
+  build:
+    context: .
+    target: runtime
+
+x-api-env: &api-env
+  APP_ENV: development
+  DATABASE_URL: postgresql+psycopg://tci:${TCI_POSTGRES_PASSWORD_URLENCODED:-${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}}@postgres:5432/tci
+
+x-vector-env: &vector-env
+  EMBEDDING_BASE_URL: ${TCI_EMBEDDING_BASE_URL:-}
+  EMBEDDING_MODEL: ${TCI_EMBEDDING_MODEL:-}
+  EMBEDDING_DIMENSIONS: ${TCI_EMBEDDING_DIMENSIONS:-}
+  EMBEDDING_API_KEY: ${TCI_EMBEDDING_API_KEY:-}
+
+x-tracing-env: &tracing-env
+  LANGFUSE_BASE_URL: ${TCI_LANGFUSE_BASE_URL:-}
+  LANGFUSE_PUBLIC_KEY: ${TCI_LANGFUSE_PUBLIC_KEY:-}
+  LANGFUSE_SECRET_KEY: ${TCI_LANGFUSE_SECRET_KEY:-}
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [observability]
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: [observability]
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${TCI_GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./observability/grafana:/etc/grafana/provisioning:ro
+      - ./observability/dashboards:/var/lib/grafana/tci-dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  postgres:
+    ports:
+      - "127.0.0.1:${TCI_POSTGRES_PORT:-5435}:5432"
+    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    environment:
+      POSTGRES_DB: tci
+      POSTGRES_USER: tci
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tci -d tci"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  migrate:
+    <<: *api-build
+    command: ["alembic", "upgrade", "head"]
+    environment: *api-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    environment:
+      <<: [*api-env, *vector-env, *tracing-env]
+      OBJECT_STORE_ENDPOINT: http://object-store:8333
+      OBJECT_STORE_DOWNLOAD_ENDPOINT: "${TCI_S3_DOWNLOAD_ENDPOINT:-http://127.0.0.1:${TCI_S3_PORT:-8333}}"
+      OBJECT_STORE_ACCESS_KEY: tci-local
+      OBJECT_STORE_SECRET_KEY: ${TCI_S3_SECRET_KEY:?Set TCI_S3_SECRET_KEY for local Compose}
+      METRICS_ENABLED: ${TCI_METRICS_ENABLED:-false}
+      CHAT_BASE_URL: ${TCI_CHAT_BASE_URL:-}
+      CHAT_MODEL: ${TCI_CHAT_MODEL:-}
+      CHAT_API_KEY: ${TCI_CHAT_API_KEY:-}
+      CHAT_CONTEXT_WINDOW: ${TCI_CHAT_CONTEXT_WINDOW:-8192}
+      CHAT_MAX_OUTPUT_TOKENS: ${TCI_CHAT_MAX_OUTPUT_TOKENS:-700}
+      CHAT_USE_VLLM_TOKENIZER: ${TCI_CHAT_USE_VLLM_TOKENIZER:-false}
+      CLAMAV_HOST: ${TCI_CLAMAV_HOST:-}
+      CLAMAV_PORT: ${TCI_CLAMAV_PORT:-3310}
+      UPLOAD_SCAN_REQUIRED: ${TCI_UPLOAD_SCAN_REQUIRED:-false}
+      DB_AUTO_CREATE_TABLES: ${DB_AUTO_CREATE_TABLES:-false}
+    ports:
+      - "127.0.0.1:${TCI_API_PORT:-8000}:8000"
+    <<: *api-build
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+    restart: unless-stopped
+
+  worker:
+    image: tci-ai-worker:dev
+    build:
+      context: .
+      target: worker
+    mem_limit: 768m
+    pids_limit: 64
+    environment:
+      <<: [*api-env, *vector-env, *tracing-env]
+      WORKER_METRICS_PORT: ${TCI_WORKER_METRICS_PORT:-9101}
+      OBJECT_STORE_ENDPOINT: http://object-store:8333
+      OBJECT_STORE_ACCESS_KEY: tci-local
+      OBJECT_STORE_SECRET_KEY: ${TCI_S3_SECRET_KEY:?Set TCI_S3_SECRET_KEY for local Compose}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      object-store:
+        condition: service_started
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${TCI_REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  object-store:
+    image: chrislusf/seaweedfs:4.48
+    environment:
+      AWS_ACCESS_KEY_ID: tci-local
+      AWS_SECRET_ACCESS_KEY: ${TCI_S3_SECRET_KEY:?Set TCI_S3_SECRET_KEY for local Compose}
+      S3_BUCKET: tci-documents
+    ports:
+      - "127.0.0.1:${TCI_S3_PORT:-8333}:8333"
+    volumes:
+      - object-store-data:/data
+    restart: unless-stopped
+
+  clamav:
+    image: clamav/clamav:1.4.7-debian13-slim
+    profiles: ["malware-scan"]
+    volumes:
+      - clamav-data:/var/lib/clamav
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:
+  grafana-data:
+  clamav-data:
+  postgres-data:
+  redis-data:
+  object-store-data:
+
